@@ -1,4 +1,4 @@
-name: Watermark opacity and edge benchmark
+name: Automatic watermark placement benchmark
 on:
   pull_request:
     branches: [main]
@@ -19,8 +19,8 @@ jobs:
       - name: Measure watermark inversion against the live model
         run: |
           mkdir -p /tmp/watermark-bench
-          python stencil_benchmark.py
+          python detector_benchmark.py
       - uses: actions/upload-artifact@v4
         with:
           name: watermark-matte-benchmark
-          path: /tmp/watermark-bench/matte-results.json
+          path: /tmp/watermark-bench/detector-results.json
