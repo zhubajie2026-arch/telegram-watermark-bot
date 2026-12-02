@@ -2,4 +2,4 @@ python-telegram-bot==22.8
 opencv-python-headless==5.1.0.95
 numpy>=2,<3
 Pillow>=11,<14
-openvino==2026.5.0
+onnxruntime==1.32.0
