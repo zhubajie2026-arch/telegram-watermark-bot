@@ -146,8 +146,8 @@ class WatermarkBot:
         return await asset.download_as_bytearray()
 
     @staticmethod
-    def file(data, index):
-        return InputFile(data, filename=f"clean_{index:02d}.jpg")
+    def file(data, index, *, attach=False):
+        return InputFile(data, filename=f"clean_{index:02d}.jpg", attach=attach)
 
     async def complete(self, messages, received_at):
         anchor = messages[0]
@@ -194,7 +194,7 @@ class WatermarkBot:
                 else:
                     await retry_flood_limit(
                         lambda: anchor.reply_media_group([
-                            InputMediaPhoto(self.file(data, index), caption=caption if i == 0 else None)
+                            InputMediaPhoto(self.file(data, index, attach=True), caption=caption if i == 0 else None)
                             for i, (index, data) in enumerate(media)
                         ])
                     )
