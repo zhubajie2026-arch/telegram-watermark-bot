@@ -13,6 +13,7 @@ PADDING = 90
 COMMON_LAYOUTS = {
     (0.73, 0), (0.78, 0), (0.78, -3), (0.83, -3), (0.83, 12),
     (0.88, -3), (0.88, 9), (0.88, 12), (0.93, 12),
+    (0.93, 0), (0.93, 3), (0.83, 18), (0.73, -12),
 }
 
 
@@ -125,7 +126,7 @@ def fit_grid(points, scores):
     for horizontal in across[:45]:
         for vertical in down[:55]:
             basis = np.stack((horizontal, vertical))
-            if abs(np.linalg.det(basis)) < 21000:
+            if abs(np.linalg.det(basis)) < 14000:
                 continue
             inv = np.linalg.inv(basis)
             for origin in points[:5]:
@@ -185,7 +186,7 @@ def refine_tile(padded, center, variants):
     return None
 
 
-def detect_watermark(image):
+def detect_watermark_layout(image):
     native_height, native_width = image.shape[:2]
     ratio = DETECTION_SIZE / max(native_height, native_width)
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
@@ -197,7 +198,8 @@ def detect_watermark(image):
                                PADDING, PADDING, PADDING, PADDING, cv.BORDER_CONSTANT)
     tile, common_tiles, other_tiles, corner_variants = templates()
     corners = corners_in_image(padded, height, width, corner_variants)
-    if len(corners) < 3 or sum(score >= 0.25 for score, *_ in corners) < 2:
+    corner_scores = [score for score, *_ in corners]
+    if len(corner_scores) < 3 or sum(score >= 0.23 for score in corner_scores) < 2:
         return None
 
     for variants in (common_tiles, other_tiles):
@@ -205,7 +207,8 @@ def detect_watermark(image):
         if found is None:
             continue
         shape, candidates, scores, scale, angle, strength = found
-        if strength < 1.25:
+        reliable_corners = len(corner_scores) == 4 and sum(corner_scores) >= 0.90
+        if strength < (0.95 if reliable_corners else 1.25) or (strength < 1.25 and len(candidates) < 7):
             continue
         grid = fit_grid(candidates, scores)
         if grid is not None:
@@ -214,8 +217,7 @@ def detect_watermark(image):
         return None
 
     mask = np.zeros((height, width), np.uint8)
-    for _, x, y, corner_shape in corners:
-        stamp(mask, corner_shape, x, y)
+    placements = [(x, y, corner_shape) for _, x, y, corner_shape in corners]
     origin, basis = grid
     refinements = []
     for delta_scale in (-0.025, 0, 0.025):
@@ -231,11 +233,24 @@ def detect_watermark(image):
                 continue
             candidate = refine_tile(padded, center, refinements)
             if candidate is None:
-                stamp(mask, shape, x, y)
+                placements.append((x, y, shape))
             else:
                 left, top, refined = candidate
-                stamp(mask, refined, left, top)
-    return cv.resize(mask, (native_width, native_height), interpolation=cv.INTER_NEAREST)
+                placements.append((left, top, refined))
+    stamps = []
+    for x, y, template in placements:
+        stamp(mask, template, x, y)
+        left, top = round(x / ratio), round(y / ratio)
+        right = round((x + template.shape[1]) / ratio)
+        bottom = round((y + template.shape[0]) / ratio)
+        resized = cv.resize(template, (right - left, bottom - top), interpolation=cv.INTER_LINEAR)
+        stamps.append((left, top, resized))
+    return cv.resize(mask, (native_width, native_height), interpolation=cv.INTER_NEAREST), stamps
+
+
+def detect_watermark(image):
+    layout = detect_watermark_layout(image)
+    return layout[0] if layout is not None else None
 
 
 def remove_watermark(image):
