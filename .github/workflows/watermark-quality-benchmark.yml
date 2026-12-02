@@ -1,4 +1,4 @@
-name: Watermark quality and CPU benchmark
+name: Watermark opacity and edge benchmark
 on:
   pull_request:
     branches: [main]
@@ -8,125 +8,19 @@ jobs:
   benchmark:
     if: github.head_ref == 'watermark-speed-quality-benchmark'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install image and export runtimes
-        run: |
-          python -m pip install -r requirements.txt onnx scikit-image
-          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
-      - name: Export the smaller MIT-licensed generator
+      - name: Install inference and image libraries
+        run: python -m pip install -r requirements.txt scikit-image
+      - name: Measure watermark inversion against the live model
         run: |
           mkdir -p /tmp/watermark-bench
-          curl -fsSL --retry 2 'https://raw.githubusercontent.com/Picsart-AI-Research/MI-GAN/2b793c5ece43f4253e32d4afc257120a5deed6f5/lib/model_zoo/migan_inference.py' -o /tmp/watermark-bench/migan_inference.py
-          curl -fsSL --retry 2 'https://drive.usercontent.google.com/download?id=1rEJ8uJszUOkP95hcq4Bbr-4M-dlyDeMa&export=download&confirm=t' -o /tmp/watermark-bench/migan-256.pt
-          python - <<'PY'
-          import sys
-          sys.path.insert(0, "/tmp/watermark-bench")
-          import torch
-          from migan_inference import Generator
-          torch.set_num_threads(1)
-          model = Generator(resolution=256).eval()
-          model.load_state_dict(torch.load("/tmp/watermark-bench/migan-256.pt", map_location="cpu", weights_only=True))
-          with torch.no_grad():
-              torch.onnx.export(model, (torch.zeros(1, 4, 256, 256),), "/tmp/watermark-bench/migan-256.onnx", input_names=["input"], output_names=["fill"], opset_version=17, dynamo=False)
-          PY
-      - name: Test masked photo structure, screen text and CPU time
-        run: |
-          python - <<'PY'
-          import json
-          import statistics
-          import time
-          import cv2 as cv
-          import numpy as np
-          import onnxruntime as ort
-          from PIL import Image, ImageDraw, ImageFont
-          from skimage import data
-          from photo_model import PhotoModel, model_file
-          from engine import transform
-
-          cv.setNumThreads(1)
-          size = 256
-          full = PhotoModel(model_file())
-          options = ort.SessionOptions()
-          options.intra_op_num_threads = 1
-          options.inter_op_num_threads = 1
-          small = ort.InferenceSession("/tmp/watermark-bench/migan-256.onnx", options, providers=["CPUExecutionProvider"])
-          stencil = np.asarray(json.load(open("watermark_templates.json"))["tile"], dtype=np.float32)
-          font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
-          screen = Image.new("RGB", (600, 800), (113, 134, 118))
-          draw = ImageDraw.Draw(screen)
-          draw.rounded_rectangle((80, 55, 530, 749), radius=40, outline="#292f32", width=8, fill="#f1f1f5")
-          for y, label in enumerate(("Device details", "Operating system  27.0", "Storage  256 GB", "Battery health  100%", "Display  120 Hz", "Available  235 GB")):
-              draw.text((120, 145 + y * 92), label, font=font, fill="#10151a")
-          pictures = [
-              ("desk", cv.cvtColor(cv.resize(data.coffee(), (800, 600)), cv.COLOR_RGB2BGR)),
-              ("text", cv.cvtColor(np.array(screen), cv.COLOR_RGB2BGR)),
-              ("face", cv.cvtColor(cv.resize(data.astronaut(), (800, 600)), cv.COLOR_RGB2BGR)),
-          ]
-
-          def overlay(original):
-              out = original.astype(np.float32)
-              focus = np.zeros(original.shape[:2], dtype=np.uint8)
-              shape = transform(stencil, 0.75, 2)
-              h, w = shape.shape
-              for top in range(50, out.shape[0] - h, 150):
-                  for left in range(23 + top % 69, out.shape[1] - w, 220):
-                      section = out[top:top+h, left:left+w]
-                      light = np.maximum(shape, 0)[..., None] / 55
-                      dark = np.maximum(-shape, 0)[..., None] / 230
-                      section[:] = section * (1 - np.minimum(light + dark, 0.75)) + 255 * np.minimum(light, 0.75)
-                      focus[top:top+h, left:left+w] |= np.uint8(np.abs(shape) > 5) * 255
-              return np.uint8(out.clip(0, 255)), cv.dilate(focus, np.ones((5, 5), np.uint8))
-
-          def compact(image, mask, strips):
-              out = image.copy()
-              h, w = mask.shape
-              for low, high in zip(np.linspace(0,h,strips+1,dtype=int)[:-1], np.linspace(0,h,strips+1,dtype=int)[1:]):
-                  top, bottom = max(0, low-80), min(h, high+80)
-                  work = np.asarray(Image.fromarray(image[top:bottom, :, ::-1]).resize((size, size), Image.Resampling.BILINEAR))
-                  known = np.float32(cv.resize(mask[top:bottom], (size,size), interpolation=cv.INTER_NEAREST) == 0)
-                  pixels = np.ascontiguousarray(work.transpose(2,0,1), dtype=np.float32) * (2/255) - 1
-                  value = np.concatenate((known[None]-.5, pixels * known[None]))[None]
-                  result = small.run(["fill"], {"input": value})[0][0].transpose(1,2,0)[:, :, ::-1]
-                  result = cv.resize(np.uint8(np.clip(result*127.5+127.5,0,255)), (w,bottom-top), interpolation=cv.INTER_LINEAR)
-                  affected = mask[low:high] != 0
-                  out[low:high][affected] = result[low-top:high-top][affected]
-              return out
-
-          methods = {
-              "migan512": full.repair,
-              "migan256": lambda a,m: compact(a,m,1),
-              "migan256-2strips": lambda a,m: compact(a,m,2),
-              "narrow-interpolation": lambda a,m: cv.inpaint(a,m,3,cv.INPAINT_NS),
-          }
-          summary = {}
-          for method, repair in methods.items():
-              values = []
-              for sample, clean in pictures:
-                  marked, mask = overlay(clean)
-                  affected = mask > 0
-                  repair(marked, mask)
-                  started = time.process_time()
-                  recovered = repair(marked, mask)
-                  elapsed = time.process_time() - started
-                  target = clean.astype(np.float32)
-                  error = np.abs(recovered.astype(np.float32) - target).mean(axis=2)
-                  assert np.array_equal(recovered[~affected], marked[~affected])
-                  gray_clean = cv.cvtColor(clean, cv.COLOR_BGR2GRAY)
-                  severe_edges = (cv.Canny(gray_clean, 75, 150) > 0) & affected
-                  edge_error = float(error[severe_edges].mean()) if severe_edges.any() else 0
-                  item = [sample, round(elapsed,3), round(float(error[affected].mean()),2), round(edge_error,2)]
-                  values.append(item)
-                  print("WATERMARK_BENCH", method, *item, flush=True)
-              summary[method] = values
-          with open("/tmp/watermark-bench/results.json","w") as report:
-              json.dump(summary,report,indent=2)
-          PY
+          python stencil_benchmark.py
       - uses: actions/upload-artifact@v4
         with:
-          name: watermark-benchmark
-          path: /tmp/watermark-bench/results.json
+          name: watermark-matte-benchmark
+          path: /tmp/watermark-bench/matte-results.json
