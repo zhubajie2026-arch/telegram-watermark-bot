@@ -71,8 +71,22 @@ def glibc_trim():
     return lambda: trim(0)
 
 
+def configure_glibc_allocator():
+    # Return large, temporary ONNX buffers to the OS as soon as they are freed.
+    # glibc otherwise raises the mmap threshold after repeated large allocations.
+    allocator = getattr(ctypes.CDLL(None), "mallopt", None)
+    if allocator is not None:
+        allocator.argtypes = (ctypes.c_int, ctypes.c_int)
+        allocator.restype = ctypes.c_int
+        mmap_threshold = -3
+        max_arenas = -8
+        allocator(mmap_threshold, 128 * 1024)
+        allocator(max_arenas, 2)
+
+
 class PhotoModel:
     def __init__(self, asset):
+        configure_glibc_allocator()
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
@@ -109,3 +123,4 @@ class PhotoModel:
         output = image.copy()
         output[affected] = repaired[affected]
         return output
+
