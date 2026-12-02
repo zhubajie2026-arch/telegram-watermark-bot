@@ -1,346 +1,244 @@
-import os
 import asyncio
+import logging
+import os
 import threading
-import shutil
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from time import perf_counter
 
 import cv2
 import numpy as np
+from PIL import Image
+from telegram import InputFile, InputMediaPhoto, Message, Update
+from telegram.error import RetryAfter, TelegramError
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from telegram import Update, InputMediaPhoto
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters
-)
+from engine import remove_watermark, templates
 
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-
-
-album_cache = {}
-album_tasks = {}
-
-
-# Render 保活
-def run_server():
-
-    server = HTTPServer(
-        ("0.0.0.0", 10000),
-        SimpleHTTPRequestHandler
-    )
-
-    server.serve_forever()
+LOG = logging.getLogger("watermark")
+MAX_FILE_SIZE = 18 * 1024 * 1024
+MAX_PHOTOS = 9
+MAX_PIXELS = 20_000_000
+MAX_IMAGE_SIDE = 2400
+ALBUM_IDLE_SECONDS = 0.65
+ALBUM_MAX_WAIT_SECONDS = 2.0
+SUPPORTED_DOCUMENTS = ("image/jpeg", "image/png", "image/webp")
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.respond(False)
 
-threading.Thread(
-    target=run_server,
-    daemon=True
-).start()
+    def do_GET(self):
+        self.respond(True)
 
+    def respond(self, include_body):
+        payload = b"ok\n" if self.path in ("/", "/health") else b"not found\n"
+        self.send_response(200 if self.path in ("/", "/health") else 404)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if include_body:
+            self.wfile.write(payload)
 
-
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    await update.message.reply_text(
-        "🤖 去水印机器人已启动\n\n"
-        "发送图片即可自动去水印\n"
-        "支持相册批量处理"
-    )
-
-
-
-# 自动检测+修复水印
-async def remove_watermark(
-    input_file,
-    output_file
-):
-
-    try:
-
-        img = cv2.imread(
-            input_file
-        )
-
-
-        if img is None:
-
-            shutil.copy(
-                input_file,
-                output_file
-            )
-
-            return
-
-
-
-        gray = cv2.cvtColor(
-            img,
-            cv2.COLOR_BGR2GRAY
-        )
-
-
-        # 检测亮色水印
-        mask = cv2.threshold(
-            gray,
-            210,
-            255,
-            cv2.THRESH_BINARY
-        )[1]
-
-
-        # 边缘文字检测
-        edge = cv2.Canny(
-            gray,
-            80,
-            160
-        )
-
-
-        mask = cv2.bitwise_or(
-            mask,
-            edge
-        )
-
-
-        kernel = np.ones(
-            (3,3),
-            np.uint8
-        )
-
-
-        mask = cv2.morphologyEx(
-            mask,
-            cv2.MORPH_CLOSE,
-            kernel
-        )
-
-
-        result = cv2.inpaint(
-            img,
-            mask,
-            3,
-            cv2.INPAINT_TELEA
-        )
-
-
-        cv2.imwrite(
-            output_file,
-            result,
-            [
-                cv2.IMWRITE_JPEG_QUALITY,
-                98
-            ]
-        )
-
-
-    except Exception as e:
-
-        print(
-            "处理错误:",
-            e
-        )
-
-        shutil.copy(
-            input_file,
-            output_file
-        )
-
-
-
-
-async def handle_photo(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    msg = update.message
-
-    group_id = msg.media_group_id
-
-
-    if not group_id:
-
-        await process_images(
-            [msg],
-            update
-        )
-
+    def log_message(self, format, *args):
         return
 
 
+def process_photo(data):
+    with Image.open(BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
+        width, height = image.size
+        if width * height > MAX_PIXELS or min(width, height) < 150:
+            raise ValueError("unsupported image size")
+        if getattr(image, "n_frames", 1) != 1:
+            raise ValueError("animated image")
 
-    if group_id not in album_cache:
-
-        album_cache[group_id] = []
-
-
-    album_cache[group_id].append(
-        msg
-    )
-
-
-    if group_id in album_tasks:
-
-        album_tasks[group_id].cancel()
-
-
-
-    album_tasks[group_id] = asyncio.create_task(
-        wait_album(
-            group_id,
-            update
-        )
-    )
-
+    image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("invalid image")
+    max_side = max(image.shape[:2])
+    if max_side > MAX_IMAGE_SIDE:
+        scale = MAX_IMAGE_SIDE / max_side
+        image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    cleaned = remove_watermark(image)
+    if cleaned is None:
+        return None
+    ok, encoded = cv2.imencode(".jpg", cleaned, (cv2.IMWRITE_JPEG_QUALITY, 95))
+    if not ok:
+        raise ValueError("JPEG encoding failed")
+    return encoded.tobytes()
 
 
-
-async def wait_album(
-    group_id,
-    update
-):
-
+async def retry_flood_limit(operation):
     try:
+        return await operation()
+    except RetryAfter as failure:
+        delay = failure.retry_after
+        seconds = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+        # Avoid keeping jobs queued indefinitely across repeated flood waits.
+        if seconds > 12:
+            raise
+        await asyncio.sleep(seconds + 0.1)
+        return await operation()
 
-        await asyncio.sleep(2)
 
+class WatermarkBot:
+    def __init__(self):
+        self.albums: dict[tuple[int, str], dict[int, Message]] = {}
+        self.last_arrival: dict[tuple[int, str], float] = {}
+        self.workers = asyncio.Semaphore(2)
+        self.active_jobs = asyncio.Semaphore(4)
 
-        photos = album_cache.pop(
-            group_id,
-            []
+    async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await update.effective_message.reply_text(
+            "直接发图片或转发相册，我会自动去除支持的水印。一次最多 9 张。"
         )
 
+    async def receive(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        message = update.effective_message
+        received_at = perf_counter()
+        if not message.media_group_id:
+            context.application.create_task(self.complete([message], received_at), update)
+            return
 
-        album_tasks.pop(
-            group_id,
-            None
-        )
+        key = (message.chat_id, message.media_group_id)
+        self.last_arrival[key] = received_at
+        pending = self.albums.get(key)
+        if pending is not None:
+            pending[message.message_id] = message
+            return
+        self.albums[key] = {message.message_id: message}
+        context.application.create_task(self.collect(key, received_at), update)
 
+    async def collect(self, key, received_at):
+        try:
+            while True:
+                now = perf_counter()
+                ready_at = min(
+                    self.last_arrival[key] + ALBUM_IDLE_SECONDS,
+                    received_at + ALBUM_MAX_WAIT_SECONDS,
+                )
+                if now >= ready_at:
+                    messages = sorted(self.albums[key].values(), key=lambda item: item.message_id)
+                    break
+                await asyncio.sleep(ready_at - now)
+        finally:
+            self.albums.pop(key, None)
+            self.last_arrival.pop(key, None)
+        await self.complete(messages, received_at)
 
-        if photos:
-
-            await process_images(
-                photos[:5],
-                update
+    async def one(self, message):
+        photo = message.photo[-1] if message.photo else message.document
+        if photo.file_size and photo.file_size > MAX_FILE_SIZE:
+            return "file", None
+        async with self.workers:
+            data = await retry_flood_limit(
+                lambda: self.download(photo)
             )
+            if len(data) > MAX_FILE_SIZE:
+                return "file", None
+            result = await asyncio.to_thread(process_photo, data)
+        return ("ok", result) if result is not None else ("no_match", None)
+
+    @staticmethod
+    async def download(photo):
+        asset = await photo.get_file()
+        return await asset.download_as_bytearray()
+
+    @staticmethod
+    def file(data, index):
+        return InputFile(data, filename=f"clean_{index:02d}.jpg")
+
+    async def complete(self, messages, received_at):
+        anchor = messages[0]
+        count = len(messages)
+        try:
+            if count > MAX_PHOTOS:
+                await anchor.reply_text("一次最多处理 9 张图片，请分两次发送。")
+                return
+            async with self.active_jobs:
+                started = perf_counter()
+                results = await asyncio.gather(
+                    *(self.one(message) for message in messages), return_exceptions=True
+                )
+                media = []
+                unsupported = 0
+                failed = 0
+                for index, item in enumerate(results, 1):
+                    if isinstance(item, BaseException):
+                        LOG.warning("WATERMARK_IMAGE_ERROR type=%s", type(item).__name__)
+                        failed += 1
+                    elif item[0] == "ok":
+                        media.append((index, item[1]))
+                    elif item[0] == "no_match":
+                        unsupported += 1
+                    else:
+                        failed += 1
+                done = len(media)
+                if not done:
+                    caption = ("没有识别到当前支持的水印，图片没有改动。"
+                               if not failed else "图片未能处理，请检查格式或文件大小后重试。")
+                    await retry_flood_limit(lambda: anchor.reply_text(caption))
+                    return
+                caption = ("✅ 水印已去除" if count == 1 else f"✅ 完成 {done}/{count} 张")
+                if unsupported:
+                    caption += f"\n{unsupported} 张未识别到支持的水印。"
+                if failed:
+                    caption += f"\n{failed} 张处理失败，请重新发送。"
+                processed = perf_counter()
+                if done == 1:
+                    index, data = media[0]
+                    await retry_flood_limit(
+                        lambda: anchor.reply_photo(self.file(data, index), caption=caption)
+                    )
+                else:
+                    await retry_flood_limit(
+                        lambda: anchor.reply_media_group([
+                            InputMediaPhoto(self.file(data, index), caption=caption if i == 0 else None)
+                            for i, (index, data) in enumerate(media)
+                        ])
+                    )
+                LOG.info(
+                    "WATERMARK_COMPLETE total=%d returned=%d processing_ms=%d elapsed_ms=%d",
+                    count, done, int((processed - started) * 1000),
+                    int((perf_counter() - received_at) * 1000),
+                )
+        except TelegramError as failure:
+            LOG.warning("WATERMARK_REPLY_ERROR type=%s", type(failure).__name__)
 
 
-    except asyncio.CancelledError:
-
-        pass
-
+async def connected(application):
+    LOG.info("WATERMARK_TELEGRAM_CONNECTED username=%s", application.bot.username)
 
 
-
-
-async def process_images(
-    messages,
-    update
-):
-
-    await update.message.reply_text(
-        "🖼 正在去水印，请稍候..."
-    )
-
-
-    async def one_image(
-        index,
-        msg
-    ):
-
-        file = await msg.photo[-1].get_file()
-
-
-        input_file = (
-            f"input_{index}.jpg"
-        )
-
-        output_file = (
-            f"output_{index}.jpg"
-        )
-
-
-        await file.download_to_drive(
-            input_file
-        )
-
-
-        await remove_watermark(
-            input_file,
-            output_file
-        )
-
-
-        return InputMediaPhoto(
-            open(
-                output_file,
-                "rb"
-            )
-        )
-
-
-
-    media = await asyncio.gather(
-        *[
-            one_image(i, msg)
-            for i, msg in enumerate(messages)
-        ]
-    )
-
-
-    await update.message.reply_media_group(
-        media=media
-    )
-
-
+async def on_error(update, context):
+    LOG.error("WATERMARK_UPDATE_ERROR type=%s", type(context.error).__name__)
 
 
 def main():
-
-    if not BOT_TOKEN:
-
-        print(
-            "缺少 BOT_TOKEN"
-        )
-
-        return
-
-
-
-    app = Application.builder().token(
-        BOT_TOKEN
-    ).build()
-
-
-
-    app.add_handler(
-        CommandHandler(
-            "start",
-            start
-        )
-    )
-
-
-    app.add_handler(
-        MessageHandler(
-            filters.PHOTO,
-            handle_photo
-        )
-    )
-
-
-    app.run_polling()
-
-
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("BOT_TOKEN must be set")
+    templates()
+    health = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), HealthHandler)
+    threading.Thread(target=health.serve_forever, daemon=True).start()
+    handlers = WatermarkBot()
+    app = Application.builder().token(token).connection_pool_size(16).post_init(connected).build()
+    app.add_handler(CommandHandler("start", handlers.start))
+    image_filter = filters.PHOTO
+    for mime_type in SUPPORTED_DOCUMENTS:
+        image_filter |= filters.Document.MimeType(mime_type)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & image_filter, handlers.receive))
+    app.add_error_handler(on_error)
+    LOG.info("WATERMARK_READY max_photos=%d", MAX_PHOTOS)
+    try:
+        app.run_polling(allowed_updates=(Update.MESSAGE,))
+    finally:
+        health.shutdown()
+        health.server_close()
 
 
 if __name__ == "__main__":
-
     main()
