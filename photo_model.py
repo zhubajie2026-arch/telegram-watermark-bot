@@ -73,11 +73,21 @@ class PhotoModel:
         generator = ov.Model(
             [nodes["/model/synthesis/b512/Add_1"].output(0)], [generator_input], "MI-GAN"
         )
-        self.compiled = core.compile_model(generator, "CPU", {
-            "INFERENCE_NUM_THREADS": 1,
-            "NUM_STREAMS": 1,
-            "INFERENCE_PRECISION_HINT": "bf16",
-        })
+        config = {"INFERENCE_NUM_THREADS": 1, "NUM_STREAMS": 1}
+        capabilities = core.get_property("CPU", "OPTIMIZATION_CAPABILITIES")
+        self.precision = "bf16" if "BF16" in capabilities else "f32"
+        try:
+            self.compiled = core.compile_model(generator, "CPU", {
+                **config, "INFERENCE_PRECISION_HINT": self.precision,
+            })
+        except RuntimeError:
+            if self.precision == "f32":
+                raise
+            self.precision = "f32"
+            self.compiled = core.compile_model(generator, "CPU", {
+                **config, "INFERENCE_PRECISION_HINT": self.precision,
+            })
+        LOG.info("WATERMARK_MODEL_BACKEND device=CPU precision=%s", self.precision)
 
     def repair(self, image, mask):
         height, width = mask.shape
