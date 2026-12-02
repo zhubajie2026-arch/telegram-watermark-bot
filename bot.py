@@ -13,7 +13,8 @@ from telegram import InputFile, InputMediaPhoto, Message, Update
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from engine import remove_watermark, templates
+from engine import detect_watermark, templates
+from photo_model import PhotoModel, model_file
 
 LOG = logging.getLogger("watermark")
 MAX_FILE_SIZE = 18 * 1024 * 1024
@@ -45,7 +46,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         return
 
 
-def process_photo(data):
+def process_photo(data, model):
     with Image.open(BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
         width, height = image.size
         if width * height > MAX_PIXELS or min(width, height) < 150:
@@ -60,9 +61,10 @@ def process_photo(data):
     if max_side > MAX_IMAGE_SIDE:
         scale = MAX_IMAGE_SIDE / max_side
         image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    cleaned = remove_watermark(image)
-    if cleaned is None:
+    mask = detect_watermark(image)
+    if mask is None:
         return None
+    cleaned = model.repair(image, mask)
     ok, encoded = cv2.imencode(".jpg", cleaned, (cv2.IMWRITE_JPEG_QUALITY, 95))
     if not ok:
         raise ValueError("JPEG encoding failed")
@@ -83,10 +85,12 @@ async def retry_flood_limit(operation):
 
 
 class WatermarkBot:
-    def __init__(self):
+    def __init__(self, model):
+        self.model = model
         self.albums: dict[tuple[int, str], dict[int, Message]] = {}
         self.last_arrival: dict[tuple[int, str], float] = {}
         self.workers = asyncio.Semaphore(2)
+        self.inference = asyncio.Semaphore(1)
         self.active_jobs = asyncio.Semaphore(4)
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -137,7 +141,8 @@ class WatermarkBot:
             )
             if len(data) > MAX_FILE_SIZE:
                 return "file", None
-            result = await asyncio.to_thread(process_photo, data)
+            async with self.inference:
+                result = await asyncio.to_thread(process_photo, data, self.model)
         return ("ok", result) if result is not None else ("no_match", None)
 
     @staticmethod
@@ -222,9 +227,11 @@ def main():
     if not token:
         raise SystemExit("BOT_TOKEN must be set")
     templates()
+    model = PhotoModel(model_file())
+    LOG.info("WATERMARK_MODEL_READY name=MI-GAN")
     health = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), HealthHandler)
     threading.Thread(target=health.serve_forever, daemon=True).start()
-    handlers = WatermarkBot()
+    handlers = WatermarkBot(model)
     app = Application.builder().token(token).connection_pool_size(16).post_init(connected).build()
     app.add_handler(CommandHandler("start", handlers.start))
     image_filter = filters.PHOTO
