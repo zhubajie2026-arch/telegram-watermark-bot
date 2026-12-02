@@ -10,6 +10,10 @@ ASSET = Path(__file__).with_name("watermark_templates.json")
 DETECTION_SIZE = 600
 MASK_KERNEL = 5
 PADDING = 90
+COMMON_LAYOUTS = {
+    (0.73, 0), (0.78, 0), (0.78, -3), (0.83, -3), (0.83, 12),
+    (0.88, -3), (0.88, 9), (0.88, 12), (0.93, 12),
+}
 
 
 def highpass(image):
@@ -34,18 +38,19 @@ def templates():
     stored = json.loads(ASSET.read_text(encoding="utf-8"))
     tile = np.asarray(stored["tile"], dtype=np.float32)
     corner = np.asarray(stored["corner"], dtype=np.float32)
-    tiles = []
+    common_tiles, other_tiles = [], []
     for scale in (0.64, 0.69, 0.73, 0.78, 0.83, 0.88, 0.93, 0.98, 1.04):
         for angle in range(-15, 22, 3):
             shape = transform(tile, scale, angle)
             high = highpass(shape)
-            tiles.append((shape, high, edge_energy(high), scale, angle))
+            variants = common_tiles if (scale, angle) in COMMON_LAYOUTS else other_tiles
+            variants.append((shape, high, edge_energy(high), scale, angle))
     corners = []
     for scale in (0.64, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00):
         for angle in (-2, 0, 2):
             shape = transform(corner, scale, angle)
             corners.append((shape, highpass(shape)))
-    return tile, tiles, corners
+    return tile, common_tiles, other_tiles, corners
 
 
 def corners_in_image(padded, height, width, variants):
@@ -100,13 +105,13 @@ def find_tiles(padded, height, width, variants):
             best = (strength, shape, correlation, energy, scale, angle)
     if best is None:
         return None
-    _, shape, signed, energy, scale, angle = best
+    strength, shape, signed, energy, scale, angle = best
     absolute = cv.matchTemplate(edge_energy(padded), energy, cv.TM_CCOEFF_NORMED)
     scores = signed + 0.17 * np.maximum(absolute, 0)
     ys, xs = strongest_peaks(scores, shape, height, width, 0.18, 22)
     points = np.column_stack((xs, ys)).astype(np.float64)
     points += (shape.shape[1] / 2 - PADDING, shape.shape[0] / 2 - PADDING)
-    return shape, points, scores[ys, xs], scale, angle
+    return shape, points, scores[ys, xs], scale, angle, strength
 
 
 def fit_grid(points, scores):
@@ -190,41 +195,46 @@ def detect_watermark(image):
         return None
     padded = cv.copyMakeBorder(highpass(gray.astype(np.float32)),
                                PADDING, PADDING, PADDING, PADDING, cv.BORDER_CONSTANT)
-    tile, tile_variants, corner_variants = templates()
+    tile, common_tiles, other_tiles, corner_variants = templates()
     corners = corners_in_image(padded, height, width, corner_variants)
     if len(corners) < 3 or sum(score >= 0.25 for score, *_ in corners) < 2:
         return None
-    mask = np.zeros((height, width), np.uint8)
-    for _, x, y, shape in corners:
-        stamp(mask, shape, x, y)
 
-    found = find_tiles(padded, height, width, tile_variants)
-    if found is not None:
-        shape, candidates, scores, scale, angle = found
+    for variants in (common_tiles, other_tiles):
+        found = find_tiles(padded, height, width, variants)
+        if found is None:
+            continue
+        shape, candidates, scores, scale, angle, strength = found
+        if strength < 1.25:
+            continue
         grid = fit_grid(candidates, scores)
         if grid is not None:
-            origin, basis = grid
-            refinements = []
-            for delta_scale in (-0.025, 0, 0.025):
-                for delta_angle in (-1.5, 0, 1.5):
-                    candidate = transform(tile, scale + delta_scale, angle + delta_angle)
-                    refinements.append((candidate, highpass(candidate)))
-            base_shape = shape
-            for row in range(-7, 8):
-                for col in range(-7, 8):
-                    center = origin + np.array([col, row]) @ basis
-                    shape = base_shape
-                    x, y = np.rint(center - np.array(shape.shape[::-1]) / 2).astype(int)
-                    if x >= width or y >= height or x + shape.shape[1] <= 0 or y + shape.shape[0] <= 0:
-                        continue
-                    candidate = refine_tile(padded, center, refinements)
-                    if candidate is not None:
-                        x, y, shape = candidate
-                    stamp(mask, shape, x, y)
-        else:
-            return None
+            break
     else:
         return None
+
+    mask = np.zeros((height, width), np.uint8)
+    for _, x, y, corner_shape in corners:
+        stamp(mask, corner_shape, x, y)
+    origin, basis = grid
+    refinements = []
+    for delta_scale in (-0.025, 0, 0.025):
+        for delta_angle in (-1.5, 0, 1.5):
+            candidate = transform(tile, scale + delta_scale, angle + delta_angle)
+            refinements.append((candidate, highpass(candidate)))
+    template_height, template_width = shape.shape
+    for row in range(-7, 8):
+        for col in range(-7, 8):
+            center = origin + np.array([col, row]) @ basis
+            x, y = np.rint(center - np.array([template_width, template_height]) / 2).astype(int)
+            if x >= width or y >= height or x + template_width <= 0 or y + template_height <= 0:
+                continue
+            candidate = refine_tile(padded, center, refinements)
+            if candidate is None:
+                stamp(mask, shape, x, y)
+            else:
+                left, top, refined = candidate
+                stamp(mask, refined, left, top)
     return cv.resize(mask, (native_width, native_height), interpolation=cv.INTER_NEAREST)
 
 
