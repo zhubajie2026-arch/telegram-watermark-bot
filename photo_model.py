@@ -1,5 +1,6 @@
 """MI-GAN inference for the detected watermark pixels."""
 
+import ctypes
 import hashlib
 import logging
 import os
@@ -9,11 +10,10 @@ from urllib.request import urlopen
 
 import cv2 as cv
 import numpy as np
-import openvino as ov
-from PIL import Image
+import onnxruntime as ort
 
 LOG = logging.getLogger("watermark")
-SIZE = 512
+WORKING_SIDE = 896
 MODEL_CAP = 32 * 1024 * 1024
 MODEL_URL = (
     "https://huggingface.co/andraniksargsyan/migan/resolve/"
@@ -60,50 +60,52 @@ def model_file():
     return path
 
 
+def glibc_trim():
+    """Return unused allocator pages between large inference jobs on Linux."""
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except AttributeError:
+        return lambda: None
+    trim.argtypes = [ctypes.c_size_t]
+    trim.restype = ctypes.c_int
+    return lambda: trim(0)
+
+
 class PhotoModel:
     def __init__(self, asset):
-        core = ov.Core()
-        full = core.read_model(str(asset))
-        nodes = {node.get_friendly_name(): node for node in full.get_ordered_ops()}
-
-        # Keep the generator. Python handles the pinned export's crop, mask and
-        # compositing so only the fixed-size inference graph runs in the service.
-        generator_input = ov.opset13.parameter([1, 4, SIZE, SIZE], ov.Type.f32, "masked_rgb")
-        nodes["/Concat_23"].output(0).replace(generator_input.output(0))
-        generator = ov.Model(
-            [nodes["/model/synthesis/b512/Add_1"].output(0)], [generator_input], "MI-GAN"
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        options.enable_cpu_mem_arena = False
+        options.enable_mem_pattern = False
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.add_session_config_entry("session.disable_prepacking", "1")
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+        self.session = ort.InferenceSession(
+            str(asset), sess_options=options, providers=["CPUExecutionProvider"]
         )
-        config = {"INFERENCE_NUM_THREADS": 1, "NUM_STREAMS": 1}
-        capabilities = core.get_property("CPU", "OPTIMIZATION_CAPABILITIES")
-        self.precision = "bf16" if "BF16" in capabilities else "f32"
-        try:
-            self.compiled = core.compile_model(generator, "CPU", {
-                **config, "INFERENCE_PRECISION_HINT": self.precision,
-            })
-        except RuntimeError:
-            if self.precision == "f32":
-                raise
-            self.precision = "f32"
-            self.compiled = core.compile_model(generator, "CPU", {
-                **config, "INFERENCE_PRECISION_HINT": self.precision,
-            })
-        LOG.info("WATERMARK_MODEL_BACKEND device=CPU precision=%s", self.precision)
+        self.trim = glibc_trim()
+        LOG.info("WATERMARK_MODEL_BACKEND device=CPU runtime=ONNX")
 
     def repair(self, image, mask):
         height, width = mask.shape
-        rgb = Image.fromarray(image[:, :, ::-1]).resize((SIZE, SIZE), Image.Resampling.BILINEAR)
-        known = (cv.resize(mask, (SIZE, SIZE), interpolation=cv.INTER_NEAREST) == 0).astype(np.float32)
-        normalized = np.asarray(rgb, dtype=np.float32).transpose(2, 0, 1) * (2 / 255) - 1
-        network_input = np.concatenate((known[None] - 0.5, normalized * known[None]), axis=0)[None]
-        inferred = self.compiled([network_input])[0][0].transpose(1, 2, 0)[:, :, ::-1]
-        repaired = cv.resize(np.uint8(np.clip(inferred * 127.5 + 127.5, 0, 255)),
-                             (width, height), interpolation=cv.INTER_LINEAR)
-
-        # Feather the inside edge of the repair without changing pixels
-        # outside the detected watermark.
-        inside = mask > 0
-        border = cv.erode(mask, np.ones((3, 3), np.uint8))
-        blend = cv.GaussianBlur(border, (5, 5), 1)[inside, None].astype(np.float32) / 255
+        if max(height, width) > WORKING_SIDE:
+            ratio = WORKING_SIDE / max(height, width)
+            working = cv.resize(image, None, fx=ratio, fy=ratio, interpolation=cv.INTER_AREA)
+            working_mask = cv.resize(mask, working.shape[:2][::-1],
+                                     interpolation=cv.INTER_NEAREST)
+        else:
+            working = image
+            working_mask = mask
+        rgb = np.ascontiguousarray(working[:, :, ::-1].transpose(2, 0, 1)[None])
+        keep = 255 - working_mask[None, None]
+        self.trim()
+        result = self.session.run(["result"], {"image": rgb, "mask": keep})[0]
+        self.trim()
+        repaired = result[0].transpose(1, 2, 0)[:, :, ::-1]
+        if repaired.shape[:2] != mask.shape:
+            repaired = cv.resize(repaired, (width, height), interpolation=cv.INTER_LINEAR)
+        affected = mask > 0
         output = image.copy()
-        output[inside] = np.rint(image[inside] * (1 - blend) + repaired[inside] * blend)
+        output[affected] = repaired[affected]
         return output
