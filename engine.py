@@ -14,6 +14,7 @@ COMMON_LAYOUTS = {
     (0.73, 0), (0.78, 0), (0.78, -3), (0.83, -3), (0.83, 12),
     (0.88, -3), (0.88, 9), (0.88, 12), (0.93, 12),
 }
+RECOVERY_LAYOUTS = {(0.93, 0), (0.93, 3), (0.83, 18), (0.73, -12)}
 
 
 def highpass(image):
@@ -33,17 +34,18 @@ def transform(template, scale, angle):
     return cv.warpAffine(template, matrix, (out_width, out_height))
 
 
-@lru_cache(maxsize=1)
-def templates():
+@lru_cache(maxsize=2)
+def templates(recovery=False):
     stored = json.loads(ASSET.read_text(encoding="utf-8"))
     tile = np.asarray(stored["tile"], dtype=np.float32)
     corner = np.asarray(stored["corner"], dtype=np.float32)
+    common_layouts = COMMON_LAYOUTS | RECOVERY_LAYOUTS if recovery else COMMON_LAYOUTS
     common_tiles, other_tiles = [], []
     for scale in (0.64, 0.69, 0.73, 0.78, 0.83, 0.88, 0.93, 0.98, 1.04):
         for angle in range(-15, 22, 3):
             shape = transform(tile, scale, angle)
             high = highpass(shape)
-            variants = common_tiles if (scale, angle) in COMMON_LAYOUTS else other_tiles
+            variants = common_tiles if (scale, angle) in common_layouts else other_tiles
             variants.append((shape, high, edge_energy(high), scale, angle))
     corners = []
     for scale in (0.64, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00):
@@ -114,7 +116,7 @@ def find_tiles(padded, height, width, variants):
     return shape, points, scores[ys, xs], scale, angle, strength
 
 
-def fit_grid(points, scores):
+def fit_grid(points, scores, minimum_cell_area=21000):
     if len(points) < 4:
         return None
     offsets = (points[:, None, :] - points[None, :, :]).reshape(-1, 2)
@@ -125,7 +127,7 @@ def fit_grid(points, scores):
     for horizontal in across[:45]:
         for vertical in down[:55]:
             basis = np.stack((horizontal, vertical))
-            if abs(np.linalg.det(basis)) < 21000:
+            if abs(np.linalg.det(basis)) < minimum_cell_area:
                 continue
             inv = np.linalg.inv(basis)
             for origin in points[:5]:
@@ -185,6 +187,21 @@ def refine_tile(padded, center, variants):
     return None
 
 
+def match_layout(padded, height, width, recovery, minimum_strength):
+    _, common_tiles, other_tiles, _ = templates(recovery)
+    for variants in (common_tiles, other_tiles):
+        found = find_tiles(padded, height, width, variants)
+        if found is None:
+            continue
+        shape, candidates, scores, scale, angle, strength = found
+        if strength < minimum_strength or (strength < 1.25 and len(candidates) < 7):
+            continue
+        grid = fit_grid(candidates, scores, 14000 if recovery else 21000)
+        if grid is not None:
+            return shape, scale, angle, grid
+    return None
+
+
 def detect_watermark(image):
     native_height, native_width = image.shape[:2]
     ratio = DETECTION_SIZE / max(native_height, native_width)
@@ -195,23 +212,24 @@ def detect_watermark(image):
         return None
     padded = cv.copyMakeBorder(highpass(gray.astype(np.float32)),
                                PADDING, PADDING, PADDING, PADDING, cv.BORDER_CONSTANT)
-    tile, common_tiles, other_tiles, corner_variants = templates()
+    tile, _, _, corner_variants = templates()
     corners = corners_in_image(padded, height, width, corner_variants)
-    if len(corners) < 3 or sum(score >= 0.25 for score, *_ in corners) < 2:
+    corner_scores = [score for score, *_ in corners]
+    if len(corner_scores) < 3 or sum(score >= 0.23 for score in corner_scores) < 2:
         return None
 
-    for variants in (common_tiles, other_tiles):
-        found = find_tiles(padded, height, width, variants)
-        if found is None:
-            continue
-        shape, candidates, scores, scale, angle, strength = found
-        if strength < 1.25:
-            continue
-        grid = fit_grid(candidates, scores)
-        if grid is not None:
-            break
-    else:
+    match = None
+    if sum(score >= 0.25 for score in corner_scores) >= 2:
+        match = match_layout(padded, height, width, False, 1.25)
+    if match is None:
+        # Dense watermark grids can have weaker tile matches. Only lower the
+        # match threshold when all four corners support the detection.
+        strong_corners = len(corner_scores) == 4 and sum(corner_scores) >= 0.90
+        minimum_strength = 0.95 if strong_corners else 1.25
+        match = match_layout(padded, height, width, True, minimum_strength)
+    if match is None:
         return None
+    shape, scale, angle, grid = match
 
     mask = np.zeros((height, width), np.uint8)
     for _, x, y, corner_shape in corners:
