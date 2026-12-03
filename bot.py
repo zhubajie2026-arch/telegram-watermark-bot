@@ -1,7 +1,13 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import os
+import signal
 import threading
+from collections import OrderedDict
+from concurrent.futures import TimeoutError as HandoffTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from time import perf_counter
@@ -23,6 +29,10 @@ MAX_PIXELS = 20_000_000
 MAX_IMAGE_SIDE = 1600
 ALBUM_IDLE_SECONDS = 0.65
 ALBUM_MAX_WAIT_SECONDS = 2.0
+WEBHOOK_PATH = "/telegram/webhook"
+MAX_UPDATE_BYTES = 512 * 1024
+MAX_PENDING_UPDATES = 128
+RECENT_UPDATE_LIMIT = 512
 SUPPORTED_DOCUMENTS = ("image/jpeg", "image/png", "image/webp")
 
 
@@ -34,16 +44,116 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.respond(True)
 
     def respond(self, include_body):
-        payload = b"ok\n" if self.path in ("/", "/health") else b"not found\n"
-        self.send_response(200 if self.path in ("/", "/health") else 404)
+        healthy = self.path in ("/", "/health")
+        self.send_payload(200 if healthy else 404, b"ok\n" if healthy else b"not found\n", include_body)
+
+    def send_payload(self, status, payload=b"", include_body=True):
+        self.send_response(status)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         if include_body:
             self.wfile.write(payload)
 
+    def do_POST(self):
+        listener = getattr(self.server, "webhook", None)
+        if self.path != WEBHOOK_PATH or listener is None:
+            self.send_payload(404)
+            return
+        offered = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "").encode("latin-1")
+        if not hmac.compare_digest(offered, listener.secret):
+            self.send_payload(403)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_payload(400)
+            return
+        if size <= 0 or size > MAX_UPDATE_BYTES:
+            self.send_payload(413 if size > MAX_UPDATE_BYTES else 400)
+            return
+        self.connection.settimeout(5)
+        try:
+            data = self.rfile.read(size)
+            if len(data) != size:
+                self.send_payload(400)
+                return
+            update = json.loads(data)
+        except (UnicodeError, ValueError, OSError):
+            self.send_payload(400)
+            return
+        if not isinstance(update, dict) or type(update.get("update_id")) is not int:
+            self.send_payload(400)
+            return
+        self.send_payload(listener.deliver(update))
+
     def log_message(self, format, *args):
         return
+
+
+
+class WebhookUpdates:
+    def __init__(self, app, secret):
+        self.app = app
+        self.secret = secret.encode("ascii")
+        self.loop = asyncio.get_running_loop()
+        self.seen = OrderedDict()
+        self.accepting = True
+
+    def deliver(self, payload):
+        delivery = asyncio.run_coroutine_threadsafe(self.enqueue(payload), self.loop)
+        try:
+            return delivery.result(timeout=3)
+        except HandoffTimeout:
+            delivery.cancel()
+            return 503
+
+    async def enqueue(self, payload):
+        if not self.accepting:
+            return 503
+        update_id = payload["update_id"]
+        if update_id in self.seen:
+            return 200
+        try:
+            update = Update.de_json(payload, self.app.bot)
+        except (TypeError, ValueError, KeyError):
+            return 400
+        try:
+            self.app.update_queue.put_nowait(update)
+        except asyncio.QueueFull:
+            return 503
+        self.seen[update_id] = None
+        if len(self.seen) > RECENT_UPDATE_LIMIT:
+            self.seen.popitem(last=False)
+        return 200
+
+
+async def run_webhook(app, health, url, secret):
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stopping.set)
+    async with app:
+        await app.start()
+        health.webhook = WebhookUpdates(app, secret)
+        try:
+            registered = await retry_flood_limit(
+                lambda: app.bot.set_webhook(
+                    url=f"{url.rstrip('/')}{WEBHOOK_PATH}",
+                    secret_token=secret,
+                    allowed_updates=(Update.MESSAGE,),
+                    max_connections=1,
+                    drop_pending_updates=False,
+                )
+            )
+            if not registered:
+                raise RuntimeError("Telegram webhook registration failed")
+            await connected(app)
+            LOG.info("WATERMARK_TRANSPORT mode=webhook")
+            await stopping.wait()
+        finally:
+            health.webhook.accepting = False
+            await app.stop()
 
 
 def process_photo(data, model):
@@ -232,7 +342,11 @@ def main():
     health = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), HealthHandler)
     threading.Thread(target=health.serve_forever, daemon=True).start()
     handlers = WatermarkBot(model)
-    app = Application.builder().token(token).connection_pool_size(16).post_init(connected).build()
+    webhook_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    builder = Application.builder().token(token).connection_pool_size(16).post_init(connected)
+    if webhook_url:
+        builder.updater(None).update_queue(asyncio.Queue(maxsize=MAX_PENDING_UPDATES))
+    app = builder.build()
     app.add_handler(CommandHandler("start", handlers.start))
     image_filter = filters.PHOTO
     for mime_type in SUPPORTED_DOCUMENTS:
@@ -241,7 +355,12 @@ def main():
     app.add_error_handler(on_error)
     LOG.info("WATERMARK_READY max_photos=%d", MAX_PHOTOS)
     try:
-        app.run_polling(allowed_updates=(Update.MESSAGE,))
+        if webhook_url:
+            webhook_secret = hashlib.sha256(f"watermark-webhook:{token}".encode()).hexdigest()
+            asyncio.run(run_webhook(app, health, webhook_url, webhook_secret))
+        else:
+            LOG.info("WATERMARK_TRANSPORT mode=polling")
+            app.run_polling(allowed_updates=(Update.MESSAGE,))
     finally:
         health.shutdown()
         health.server_close()
@@ -249,3 +368,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
